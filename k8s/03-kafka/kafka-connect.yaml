@@ -1,0 +1,86 @@
+---
+# Kafka Connect (Debezium) — reads Postgres logical replication → writes CDC topics
+#
+# IMAGE: debezium/connect:2.5 ships with the Postgres connector plugin built-in.
+# GROUP_ID: identifies this Connect cluster for distributed mode coordination.
+# Internal topics pre-created by kafka-topics.yaml with replication.factor=1.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka-connect
+  namespace: retail-analytics
+  labels:
+    app: kafka-connect
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kafka-connect
+  template:
+    metadata:
+      labels:
+        app: kafka-connect
+    spec:
+      containers:
+        - name: kafka-connect
+          image: debezium/connect:2.5
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8083
+          env:
+            - name: BOOTSTRAP_SERVERS
+              value: retail-kafka-kafka-bootstrap.retail-analytics:9092
+            - name: GROUP_ID
+              value: "retail-connect-cluster"
+            - name: CONFIG_STORAGE_TOPIC
+              value: "retail.connect.configs"
+            - name: OFFSET_STORAGE_TOPIC
+              value: "retail.connect.offsets"
+            - name: STATUS_STORAGE_TOPIC
+              value: "retail.connect.status"
+            - name: CONFIG_STORAGE_REPLICATION_FACTOR
+              value: "1"
+            - name: OFFSET_STORAGE_REPLICATION_FACTOR
+              value: "1"
+            - name: STATUS_STORAGE_REPLICATION_FACTOR
+              value: "1"
+            # JSON without schema wrapper — Flink parses raw Debezium JSON
+            - name: KEY_CONVERTER
+              value: "org.apache.kafka.connect.json.JsonConverter"
+            - name: VALUE_CONVERTER
+              value: "org.apache.kafka.connect.json.JsonConverter"
+            - name: KEY_CONVERTER_SCHEMAS_ENABLE
+              value: "false"
+            - name: VALUE_CONVERTER_SCHEMAS_ENABLE
+              value: "false"
+            - name: OFFSET_FLUSH_INTERVAL_MS
+              value: "10000"
+          readinessProbe:
+            httpGet: { path: /connectors, port: 8083 }
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            httpGet: { path: /connectors, port: 8083 }
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests: { memory: "512Mi", cpu: "250m" }
+            limits:   { memory: "1Gi",   cpu: "1" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-connect
+  namespace: retail-analytics
+  labels:
+    app: kafka-connect
+spec:
+  type: NodePort
+  selector:
+    app: kafka-connect
+  ports:
+    - port: 8083
+      targetPort: 8083
+      nodePort: 30084

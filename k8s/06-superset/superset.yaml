@@ -1,0 +1,119 @@
+---
+# Apache Superset — Dashboard UI
+#
+# Superset connects to:
+#   1. Trino (ad-hoc SQL over Iceberg bronze/silver/gold tables)
+#   2. ClickHouse (real-time panels from aggregated OLAP tables)
+#
+# CONNECTION STRINGS (add in Superset UI → Settings → Database Connections):
+#   Trino:      trino://trino@trino.retail-analytics:8080/iceberg
+#   ClickHouse: clickhousedb://default:@clickhouse.retail-analytics:8123/retail
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: superset
+  namespace: retail-analytics
+  labels:
+    app: superset
+    app.kubernetes.io/part-of: retail-analytics
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: superset
+  template:
+    metadata:
+      labels:
+        app: superset
+    spec:
+      initContainers:
+        - name: superset-init
+          image: apache/superset:3.1.0
+          imagePullPolicy: IfNotPresent
+          command: [sh, -c]
+          args:
+            - |
+              set -e
+              echo "Installing DB drivers..."
+              pip install --quiet sqlalchemy-trino clickhouse-connect
+              echo "Running db upgrade..."
+              superset db upgrade
+              echo "Creating admin user..."
+              superset fab create-admin \
+                --username admin \
+                --firstname Admin \
+                --lastname User \
+                --email admin@retail.com \
+                --password admin123 || true
+              echo "Running superset init..."
+              superset init
+              echo "Init complete."
+          env:
+            - name: SUPERSET_SECRET_KEY
+              value: "retail_analytics_superset_secret_key_dev"
+            - name: SQLALCHEMY_DATABASE_URI
+              value: "sqlite:////app/superset_home/superset.db"
+          volumeMounts:
+            - name: superset-home
+              mountPath: /app/superset_home
+      containers:
+        - name: superset
+          image: apache/superset:3.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8088
+          command: [sh, -c]
+          args:
+            - superset run -h 0.0.0.0 -p 8088 --with-threads
+          env:
+            - name: SUPERSET_SECRET_KEY
+              value: "retail_analytics_superset_secret_key_dev"
+            - name: SQLALCHEMY_DATABASE_URI
+              value: "sqlite:////app/superset_home/superset.db"
+            - name: SUPERSET_WEBSERVER_PORT
+              value: "8088"
+            - name: PYTHONPATH
+              value: "/app/pythonpath_dev"
+          volumeMounts:
+            - name: superset-home
+              mountPath: /app/superset_home
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8088
+            initialDelaySeconds: 60
+            periodSeconds: 15
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8088
+            initialDelaySeconds: 120
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu:    "250m"
+            limits:
+              memory: "1Gi"
+              cpu:    "1"
+      volumes:
+        - name: superset-home
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: superset
+  namespace: retail-analytics
+  labels:
+    app: superset
+spec:
+  type: NodePort
+  selector:
+    app: superset
+  ports:
+    - port: 8088
+      targetPort: 8088
+      nodePort: 30088

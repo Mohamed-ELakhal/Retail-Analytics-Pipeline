@@ -1,0 +1,288 @@
+---
+# CDC raw topics — log-compacted, keyed by PK, retained 7d for CDC replay
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: retail.postgres.orders.cdc
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+spec:
+  partitions: 6
+  replicas: 1
+  config:
+    cleanup.policy: compact
+    retention.ms:   "604800000"
+    compression.type: lz4
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: retail.postgres.order-items.cdc
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+spec:
+  # topicName decouples the Kubernetes resource name (RFC 1123 — no underscores)
+  # from the actual Kafka topic name. Debezium generates the topic name from the
+  # Postgres table name (public.order_items) which contains an underscore.
+  # The K8s resource uses a hyphen; the real Kafka topic retains the underscore.
+  topicName: retail.postgres.order_items.cdc
+  partitions: 6
+  replicas: 1
+  config:
+    cleanup.policy: compact
+    retention.ms:   "604800000"
+    compression.type: lz4
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: retail.postgres.products.cdc
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+spec:
+  partitions: 2
+  replicas: 1
+  config:
+    cleanup.policy: compact
+    retention.ms:   "2592000000"   # 30d — dimensions retained longer
+    compression.type: lz4
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: retail.postgres.stores.cdc
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+spec:
+  partitions: 2
+  replicas: 1
+  config:
+    cleanup.policy: compact
+    retention.ms:   "2592000000"
+    compression.type: lz4
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: retail.postgres.customers.cdc
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+spec:
+  partitions: 3
+  replicas: 1
+  config:
+    cleanup.policy: compact
+    retention.ms:   "2592000000"
+    compression.type: lz4
+---
+# Silver: cleaned domain events from Flink
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: retail.events.sales
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+spec:
+  partitions: 6
+  replicas: 1
+  config:
+    cleanup.policy: delete
+    retention.ms:   "604800000"
+    compression.type: lz4
+---
+# Gold: 1-minute tumbling window aggregates → fed into ClickHouse
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: retail.agg.sales-1min
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+spec:
+  partitions: 3
+  replicas: 1
+  config:
+    cleanup.policy: delete
+    retention.ms:   "86400000"    # 1d (ClickHouse maintains long-term data)
+    compression.type: lz4
+---
+# Gold: store-level metrics → ClickHouse Kafka engine
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: retail.agg.store-metrics
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+spec:
+  partitions: 3
+  replicas: 1
+  config:
+    cleanup.policy: delete
+    retention.ms:   "604800000"
+    compression.type: lz4
+---
+# Dead letter queue
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: dead-letter
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+spec:
+  partitions: 1
+  replicas: 1
+  config:
+    cleanup.policy: delete
+    retention.ms:   "604800000"
+---
+# Kafka Connect internal topics (must pre-create with replication=1 for local dev)
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: retail.connect.configs
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+spec:
+  partitions: 1
+  replicas: 1
+  config:
+    cleanup.policy: compact
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: retail.connect.offsets
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+spec:
+  partitions: 25
+  replicas: 1
+  config:
+    cleanup.policy: compact
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: retail.connect.status
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+spec:
+  partitions: 5
+  replicas: 1
+  config:
+    cleanup.policy: compact
+---
+# Schema Registry
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: schema-registry
+  namespace: retail-analytics
+  labels:
+    app: schema-registry
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: schema-registry
+  template:
+    metadata:
+      labels:
+        app: schema-registry
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: schema-registry
+          image: confluentinc/cp-schema-registry:7.5.3
+          ports:
+            - containerPort: 8081
+          env:
+            - name: SCHEMA_REGISTRY_HOST_NAME
+              value: schema-registry
+            - name: SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS
+              value: retail-kafka-kafka-bootstrap.retail-analytics:9092
+            - name: SCHEMA_REGISTRY_LISTENERS
+              value: http://0.0.0.0:8081
+          readinessProbe:
+            httpGet: { path: /subjects, port: 8081 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            requests: { memory: "512Mi", cpu: "250m" }
+            limits:   { memory: "1Gi" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: schema-registry
+  namespace: retail-analytics
+spec:
+  type: NodePort
+  selector:
+    app: schema-registry
+  ports:
+    - port: 8081
+      targetPort: 8081
+      nodePort: 30081
+---
+# Kafka UI — shows Kafka Connect connectors via KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka-ui
+  namespace: retail-analytics
+  labels:
+    app: kafka-ui
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kafka-ui
+  template:
+    metadata:
+      labels:
+        app: kafka-ui
+    spec:
+      containers:
+        - name: kafka-ui
+          image: provectuslabs/kafka-ui:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: KAFKA_CLUSTERS_0_NAME
+              value: retail-cluster
+            - name: KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS
+              value: retail-kafka-kafka-bootstrap.retail-analytics:9092
+            - name: KAFKA_CLUSTERS_0_SCHEMAREGISTRY
+              value: http://schema-registry.retail-analytics:8081
+            - name: KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME
+              value: debezium-connect
+            - name: KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS
+              value: http://kafka-connect.retail-analytics:8083
+          resources:
+            requests: { memory: "256Mi", cpu: "100m" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-ui
+  namespace: retail-analytics
+spec:
+  type: NodePort
+  selector:
+    app: kafka-ui
+  ports:
+    - port: 8080
+      targetPort: 8080
+      nodePort: 30080

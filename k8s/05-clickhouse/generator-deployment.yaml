@@ -1,0 +1,73 @@
+---
+# Data Generator Deployment — inserts synthetic orders into Postgres
+# Debezium picks up changes via logical replication → Kafka → Flink
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: retail-generator
+  namespace: retail-analytics
+  labels:
+    app: retail-generator
+    app.kubernetes.io/part-of: retail-analytics
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: retail-generator
+  template:
+    metadata:
+      labels:
+        app: retail-generator
+    spec:
+      restartPolicy: Always
+      initContainers:
+        - name: wait-for-postgres
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              until nc -z postgres.retail-analytics 5432; do
+                echo "Waiting for Postgres..."; sleep 5
+              done
+              echo "Postgres ready."
+      containers:
+        - name: generator
+          image: retail-analytics/generator:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - python
+            - generator.py
+            - --tps
+            - "5"
+            - --flash-every
+            - "500"
+          env:
+            - name: POSTGRES_HOST
+              value: postgres.retail-analytics
+            - name: POSTGRES_PORT
+              value: "5432"
+            - name: POSTGRES_DB
+              value: retail_db
+            - name: POSTGRES_USER
+              value: retail_user
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: password
+          # FIX: pgrep -f checks the actual process name — same fix as
+          # fraud-detection producer (open('/tmp/alive') always fails).
+          livenessProbe:
+            exec:
+              command: ["pgrep", "-f", "python generator.py"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu:    "100m"
+            limits:
+              memory: "256Mi"
+              cpu:    "250m"

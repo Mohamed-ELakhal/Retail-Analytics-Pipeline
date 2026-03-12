@@ -1,0 +1,241 @@
+---
+# ClickHouse — Real-time OLAP store for sub-second dashboard queries
+#
+# WHY CLICKHOUSE OVER PINOT:
+#   Apache Pinot requires ZooKeeper + Helix Controller + Broker + Server.
+#   That's 4+ pods, ~3GB RAM minimum. On a 16GB dev laptop this leaves
+#   nothing for Flink + Kafka + MinIO.
+#   ClickHouse runs as a single pod, uses ~512MB base RAM, and delivers
+#   comparable query performance for our workload (single-node analytics).
+#
+# INGESTION STRATEGY:
+#   ClickHouse uses the Kafka table engine to consume directly from Kafka.
+#   Flink writes aggregates to retail.agg.sales-1min and retail.agg.store-metrics.
+#   ClickHouse reads those topics via its Kafka engine tables, then a
+#   Materialized View inserts rows into the actual query tables.
+#   This avoids a separate JDBC sink in PyFlink (which requires extra JARs
+#   and adds JMX MBean conflicts on restart — same issue as exactly-once Kafka).
+#
+# TABLES (created via init SQL):
+#   sales_1min_kafka    — Kafka engine (raw ingestion from Flink agg topic)
+#   sales_1min          — MergeTree table (query target)
+#   mv_sales_1min       — Materialized View (kafka → mergetree)
+#   store_metrics_kafka — Kafka engine for store-level KPIs
+#   store_metrics       — MergeTree table
+#   mv_store_metrics    — Materialized View
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: clickhouse-init
+  namespace: retail-analytics
+data:
+  init.sql: |
+    -- ── Database ───────────────────────────────────────────────
+    CREATE DATABASE IF NOT EXISTS retail;
+
+    -- ── 1-minute sales aggregates ──────────────────────────────
+    -- Kafka engine table: reads from retail.agg.sales-1min
+    -- Messages are JSON from Flink's StatementSet sink
+    CREATE TABLE IF NOT EXISTS retail.sales_1min_kafka (
+        window_start    DateTime,
+        window_end      DateTime,
+        store_id        Int32,
+        store_name      String,
+        region          String,
+        category        String,
+        total_revenue   Float64,
+        total_quantity  Int64,
+        order_count     Int64,
+        avg_order_value Float64
+    ) ENGINE = Kafka
+    SETTINGS
+        kafka_broker_list         = 'retail-kafka-kafka-bootstrap.retail-analytics:9092',
+        kafka_topic_list          = 'retail.agg.sales-1min',
+        kafka_group_name          = 'clickhouse-sales-1min',
+        kafka_format              = 'JSONEachRow',
+        kafka_num_consumers       = 1,
+        kafka_skip_broken_messages = 100;
+
+    -- MergeTree query table (partitioned by day for fast range scans)
+    CREATE TABLE IF NOT EXISTS retail.sales_1min (
+        window_start    DateTime,
+        window_end      DateTime,
+        store_id        Int32,
+        store_name      String,
+        region          String,
+        category        String,
+        total_revenue   Float64,
+        total_quantity  Int64,
+        order_count     Int64,
+        avg_order_value Float64,
+        ingested_at     DateTime DEFAULT now()
+    ) ENGINE = MergeTree()
+    PARTITION BY toDate(window_start)
+    ORDER BY (window_start, store_id, category);
+
+    -- Materialized View: Kafka → MergeTree (automatic on INSERT)
+    CREATE MATERIALIZED VIEW IF NOT EXISTS retail.mv_sales_1min
+    TO retail.sales_1min AS
+    SELECT
+        window_start, window_end, store_id, store_name,
+        region, category, total_revenue, total_quantity,
+        order_count, avg_order_value
+    FROM retail.sales_1min_kafka;
+
+    -- ── Store-level KPI metrics ────────────────────────────────
+    CREATE TABLE IF NOT EXISTS retail.store_metrics_kafka (
+        metric_ts       DateTime,
+        store_id        Int32,
+        store_name      String,
+        region          String,
+        store_type      String,
+        hourly_revenue  Float64,
+        hourly_orders   Int64,
+        hourly_items    Int64,
+        top_category    String,
+        avg_basket_size Float64
+    ) ENGINE = Kafka
+    SETTINGS
+        kafka_broker_list         = 'retail-kafka-kafka-bootstrap.retail-analytics:9092',
+        kafka_topic_list          = 'retail.agg.store-metrics',
+        kafka_group_name          = 'clickhouse-store-metrics',
+        kafka_format              = 'JSONEachRow',
+        kafka_num_consumers       = 1,
+        kafka_skip_broken_messages = 100;
+
+    CREATE TABLE IF NOT EXISTS retail.store_metrics (
+        metric_ts       DateTime,
+        store_id        Int32,
+        store_name      String,
+        region          String,
+        store_type      String,
+        hourly_revenue  Float64,
+        hourly_orders   Int64,
+        hourly_items    Int64,
+        top_category    String,
+        avg_basket_size Float64,
+        ingested_at     DateTime DEFAULT now()
+    ) ENGINE = MergeTree()
+    PARTITION BY toDate(metric_ts)
+    ORDER BY (metric_ts, store_id);
+
+    CREATE MATERIALIZED VIEW IF NOT EXISTS retail.mv_store_metrics
+    TO retail.store_metrics AS
+    SELECT
+        metric_ts, store_id, store_name, region, store_type,
+        hourly_revenue, hourly_orders, hourly_items,
+        top_category, avg_basket_size
+    FROM retail.store_metrics_kafka;
+
+    -- ── Useful analytical views ────────────────────────────────
+    -- Top stores by revenue (last hour)
+    CREATE VIEW IF NOT EXISTS retail.v_top_stores_1h AS
+    SELECT
+        store_name, region,
+        sum(total_revenue) AS revenue_1h,
+        sum(order_count)   AS orders_1h,
+        sum(total_quantity) AS items_1h
+    FROM retail.sales_1min
+    WHERE window_start >= now() - INTERVAL 1 HOUR
+    GROUP BY store_name, region
+    ORDER BY revenue_1h DESC;
+
+    -- Revenue by category (last hour)
+    CREATE VIEW IF NOT EXISTS retail.v_category_revenue_1h AS
+    SELECT
+        category,
+        sum(total_revenue) AS revenue,
+        sum(order_count)   AS orders,
+        round(sum(total_revenue)/nullif(sum(order_count),0), 2) AS aov
+    FROM retail.sales_1min
+    WHERE window_start >= now() - INTERVAL 1 HOUR
+    GROUP BY category
+    ORDER BY revenue DESC;
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: clickhouse
+  namespace: retail-analytics
+  labels:
+    app: clickhouse
+    app.kubernetes.io/part-of: retail-analytics
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: clickhouse
+  template:
+    metadata:
+      labels:
+        app: clickhouse
+    spec:
+      containers:
+        - name: clickhouse
+          image: clickhouse/clickhouse-server:24.3
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8123
+            - name: native
+              containerPort: 9000
+          env:
+            - name: CLICKHOUSE_DB
+              value: retail
+            - name: CLICKHOUSE_USER
+              value: default
+            - name: CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT
+              value: "1"
+          volumeMounts:
+            - name: init-sql
+              mountPath: /docker-entrypoint-initdb.d
+            - name: data
+              mountPath: /var/lib/clickhouse
+          readinessProbe:
+            httpGet:
+              path: /ping
+              port: 8123
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: 8123
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "1Gi"
+              cpu:    "500m"
+            limits:
+              memory: "2.5Gi"
+              cpu:    "2"
+      volumes:
+        - name: init-sql
+          configMap:
+            name: clickhouse-init
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: clickhouse
+  namespace: retail-analytics
+  labels:
+    app: clickhouse
+spec:
+  type: NodePort
+  selector:
+    app: clickhouse
+  ports:
+    - name: http
+      port:       8123
+      targetPort: 8123
+      nodePort:   30123
+    - name: native
+      port:       9000
+      targetPort: 9000
+      nodePort:   30900

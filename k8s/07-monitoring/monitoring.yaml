@@ -1,0 +1,243 @@
+---
+# Prometheus
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: retail-analytics
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      serviceAccountName: prometheus-sa
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v2.48.0
+          args:
+            - "--config.file=/etc/prometheus/prometheus.yml"
+            - "--storage.tsdb.path=/prometheus"
+            - "--storage.tsdb.retention.time=7d"
+            - "--web.enable-lifecycle"
+          ports:
+            - containerPort: 9090
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+            - name: data
+              mountPath: /prometheus
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu:    "250m"
+            limits:
+              memory: "1Gi"
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-sa
+  namespace: retail-analytics
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: retail-prometheus-role
+rules:
+  - apiGroups: [""]
+    resources: ["pods","services","endpoints","nodes"]
+    verbs: ["get","list","watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: retail-prometheus-role-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: retail-prometheus-role
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-sa
+    namespace: retail-analytics
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: retail-analytics
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+
+    scrape_configs:
+      # Flink TaskManager metrics (Prometheus reporter on port 9249)
+      - job_name: flink
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [retail-analytics]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_container_port_name]
+            regex: prom-metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_label_component]
+            target_label: flink_component
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+
+      # Kafka JMX metrics via Strimzi exporter
+      - job_name: kafka
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [retail-analytics]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_strimzi_io_kind]
+            regex: Kafka
+            action: keep
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+
+      # ClickHouse metrics (built-in Prometheus endpoint)
+      - job_name: clickhouse
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [retail-analytics]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            regex: clickhouse
+            action: keep
+          - source_labels: [__address__]
+            replacement: $1:9363
+            target_label: __address__
+
+      # Kafka Connect metrics
+      - job_name: kafka-connect
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [retail-analytics]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            regex: kafka-connect
+            action: keep
+
+      - job_name: prometheus
+        static_configs:
+          - targets: ["localhost:9090"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: retail-analytics
+spec:
+  type: NodePort
+  selector:
+    app: prometheus
+  ports:
+    - port: 9090
+      targetPort: 9090
+      nodePort: 30090
+---
+# Grafana
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: retail-analytics
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      containers:
+        - name: grafana
+          image: grafana/grafana:10.2.0
+          ports:
+            - containerPort: 3000
+          env:
+            - name: GF_SECURITY_ADMIN_USER
+              value: admin
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              value: admin
+            - name: GF_INSTALL_PLUGINS
+              value: "grafana-clock-panel,vertamedia-clickhouse-datasource"
+          volumeMounts:
+            - name: datasources
+              mountPath: /etc/grafana/provisioning/datasources
+            - name: data
+              mountPath: /var/lib/grafana
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu:    "100m"
+            limits:
+              memory: "512Mi"
+      volumes:
+        - name: datasources
+          configMap:
+            name: grafana-datasources
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: retail-analytics
+data:
+  datasource.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        url: http://prometheus.retail-analytics:9090
+        isDefault: true
+        access: proxy
+      - name: ClickHouse
+        type: grafana-clickhouse-datasource
+        url: http://clickhouse.retail-analytics:8123
+        jsonData:
+          defaultDatabase: retail
+          port: 8123
+          server: clickhouse.retail-analytics
+          username: default
+          tlsSkipVerify: true
+        access: proxy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: retail-analytics
+spec:
+  type: NodePort
+  selector:
+    app: grafana
+  ports:
+    - port: 3000
+      targetPort: 3000
+      nodePort: 30030

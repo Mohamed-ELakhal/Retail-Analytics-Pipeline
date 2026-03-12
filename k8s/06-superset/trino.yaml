@@ -1,0 +1,130 @@
+---
+# Trino — Ad-hoc SQL over Iceberg tables (bronze/silver/gold)
+# Same pattern as fraud-detection project (REST catalog connector).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trino-catalog-config
+  namespace: retail-analytics
+  labels:
+    app: trino
+data:
+  node.properties: |
+    node.environment=production
+    node.id=trino-coordinator
+    node.data-dir=/data/trino
+
+  jvm.config: |
+    -server
+    -Xmx1536m
+    -XX:+UseG1GC
+    -XX:G1HeapRegionSize=32M
+    -XX:+ExplicitGCInvokesConcurrent
+    -XX:+HeapDumpOnOutOfMemoryError
+    -XX:+ExitOnOutOfMemoryError
+    -Djdk.attach.allowAttachSelf=true
+
+  config.properties: |
+    coordinator=true
+    node-scheduler.include-coordinator=true
+    http-server.http.port=8080
+    query.max-memory=1GB
+    query.max-memory-per-node=512MB
+    discovery.uri=http://localhost:8080
+
+  log.properties: |
+    io.trino=INFO
+
+  iceberg.properties: |
+    connector.name=iceberg
+    iceberg.catalog.type=rest
+    iceberg.rest-catalog.uri=http://iceberg-rest-catalog.retail-analytics:8181
+    iceberg.rest-catalog.warehouse=s3://retail-warehouse/iceberg
+    fs.native-s3.enabled=true
+    s3.endpoint=http://minio-nodeport.retail-analytics:9000
+    s3.region=us-east-1
+    s3.aws-access-key=admin
+    s3.aws-secret-key=password123
+    s3.path-style-access=true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trino
+  namespace: retail-analytics
+  labels:
+    app: trino
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: trino
+  template:
+    metadata:
+      labels:
+        app: trino
+    spec:
+      containers:
+        - name: trino
+          image: trinodb/trino:435
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            requests:
+              memory: "1Gi"
+              cpu:    "500m"
+            limits:
+              memory: "2Gi"
+              cpu:    "1"
+          volumeMounts:
+            - name: trino-config
+              mountPath: /etc/trino/node.properties
+              subPath: node.properties
+            - name: trino-config
+              mountPath: /etc/trino/jvm.config
+              subPath: jvm.config
+            - name: trino-config
+              mountPath: /etc/trino/config.properties
+              subPath: config.properties
+            - name: trino-config
+              mountPath: /etc/trino/log.properties
+              subPath: log.properties
+            - name: trino-config
+              mountPath: /etc/trino/catalog/iceberg.properties
+              subPath: iceberg.properties
+          readinessProbe:
+            httpGet:
+              path: /v1/info
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /v1/info
+              port: 8080
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            failureThreshold: 3
+      volumes:
+        - name: trino-config
+          configMap:
+            name: trino-catalog-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: trino
+  namespace: retail-analytics
+  labels:
+    app: trino
+spec:
+  type: NodePort
+  selector:
+    app: trino
+  ports:
+    - port: 8080
+      targetPort: 8080
+      nodePort: 30083

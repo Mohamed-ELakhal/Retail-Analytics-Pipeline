@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?xml-stylesheet type="text/xsl" href="configuration.xsl"?>
+<!--
+  Hadoop S3A configuration for MinIO (in-cluster, plain HTTP).
+
+  HOW THIS FILE IS LOADED — CLASSPATH METHOD (primary)
+  =====================================================
+  Hadoop's Configuration static block registers "core-site.xml" as a
+  default resource and loads it via ClassLoader.getResource("core-site.xml").
+  The Dockerfile bundles this file into hadoop-conf-bundle.jar in /opt/flink/lib/.
+  Hadoop finds it automatically at JVM startup — no HADOOP_CONF_DIR needed.
+
+  WHY fs.s3a.impl.disable.cache=true IS CRITICAL
+  ================================================
+  Hadoop caches FileSystem instances keyed by (scheme, authority, ugi).
+  Without disable.cache=true, a stale cached S3AFileSystem with the wrong
+  endpoint is returned on every FileSystem.get() call after the first.
+-->
+<configuration>
+  <property>
+    <name>fs.s3a.impl</name>
+    <value>org.apache.hadoop.fs.s3a.S3AFileSystem</value>
+  </property>
+  <property>
+    <name>fs.s3a.impl.disable.cache</name>
+    <value>true</value>
+  </property>
+  <property>
+    <name>fs.s3a.endpoint</name>
+    <value>http://minio-nodeport.retail-analytics:9000</value>
+  </property>
+  <property>
+    <name>fs.s3a.path.style.access</name>
+    <value>true</value>
+  </property>
+  <property>
+    <name>fs.s3a.aws.credentials.provider</name>
+    <value>org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider</value>
+  </property>
+  <property>
+    <name>fs.s3a.access.key</name>
+    <value>admin</value>
+  </property>
+  <property>
+    <name>fs.s3a.secret.key</name>
+    <value>password123</value>
+  </property>
+  <property>
+    <name>fs.s3a.connection.ssl.enabled</name>
+    <value>false</value>
+  </property>
+  <property>
+    <name>fs.s3a.fast.upload</name>
+    <value>true</value>
+  </property>
+</configuration>

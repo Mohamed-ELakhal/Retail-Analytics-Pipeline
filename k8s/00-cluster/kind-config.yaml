@@ -1,0 +1,55 @@
+# kind-config.yaml — Retail Analytics Pipeline
+# 3-node: 1 control-plane + 2 workers (same topology as fraud-detection)
+# Adds NodePorts for Postgres(5432), ClickHouse(8123/9100), Superset(8088), Kafka Connect(8084)
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-status-update-frequency: "10s"
+    extraPortMappings:
+      - { containerPort: 30080, hostPort: 8080, protocol: TCP }   # Kafka UI
+      - { containerPort: 30081, hostPort: 8081, protocol: TCP }   # Schema Registry
+      - { containerPort: 30082, hostPort: 8082, protocol: TCP }   # Flink UI
+      - { containerPort: 30083, hostPort: 8083, protocol: TCP }   # Trino
+      - { containerPort: 30000, hostPort: 9000, protocol: TCP }   # MinIO S3
+      - { containerPort: 30001, hostPort: 9001, protocol: TCP }   # MinIO Console
+      - { containerPort: 30090, hostPort: 9090, protocol: TCP }   # Prometheus
+      - { containerPort: 30030, hostPort: 3000, protocol: TCP }   # Grafana
+      - { containerPort: 30092, hostPort: 9092, protocol: TCP }   # Kafka bootstrap
+      - { containerPort: 30093, hostPort: 30093, protocol: TCP }  # Kafka broker 0
+      - { containerPort: 30094, hostPort: 30094, protocol: TCP }  # Kafka broker 1
+      - { containerPort: 30095, hostPort: 30095, protocol: TCP }  # Kafka broker 2
+      - { containerPort: 30432, hostPort: 5432,  protocol: TCP }  # Postgres CDC source
+      - { containerPort: 30123, hostPort: 8123,  protocol: TCP }  # ClickHouse HTTP API
+      - { containerPort: 30900, hostPort: 9100,  protocol: TCP }  # ClickHouse native TCP
+      - { containerPort: 30088, hostPort: 8088,  protocol: TCP }  # Superset dashboard
+      - { containerPort: 30084, hostPort: 8084,  protocol: TCP }  # Kafka Connect REST API
+  - role: worker
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "workload=flink,workload-storage=true,workload-kafka=true"
+            eviction-hard: "memory.available<200Mi,nodefs.available<5%"
+            eviction-soft: "memory.available<300Mi,nodefs.available<10%"
+            eviction-soft-grace-period: "memory.available=30s,nodefs.available=30s"
+  - role: worker
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "workload=storage,workload-flink=true,workload-kafka=true"
+            eviction-hard: "memory.available<200Mi,nodefs.available<5%"
+            eviction-soft: "memory.available<300Mi,nodefs.available<10%"
+            eviction-soft-grace-period: "memory.available=30s,nodefs.available=30s"
+networking:
+  disableDefaultCNI: false
+  podSubnet:     "10.244.0.0/16"
+  serviceSubnet: "10.96.0.0/12"

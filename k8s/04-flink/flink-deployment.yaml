@@ -1,0 +1,166 @@
+---
+# FlinkDeployment — Retail Analytics Pipeline
+#
+# Same operator pattern as fraud-detection project.
+# Key differences:
+#   - job entrypoint: retail_job.py (not fraud_job.py)
+#   - parallelism: 2 (retail has higher throughput from multi-table CDC)
+#   - image: retail-analytics/flink-jobs:latest
+#   - adds POSTGRES_* env vars for Debezium connector awareness
+#   - adds CLICKHOUSE_* env vars for OLAP sink topic routing
+apiVersion: flink.apache.org/v1beta1
+kind: FlinkDeployment
+metadata:
+  name: retail-analytics-job
+  namespace: retail-analytics
+  labels:
+    app.kubernetes.io/part-of: retail-analytics
+    app.kubernetes.io/component: stream-processor
+spec:
+  image: retail-analytics/flink-jobs:latest
+  imagePullPolicy: IfNotPresent
+  flinkVersion: v1_18
+  flinkConfiguration:
+    parallelism.default:                               "2"
+    taskmanager.numberOfTaskSlots:                     "2"
+    state.backend:                                     "rocksdb"
+    state.backend.incremental:                         "true"
+    state.checkpoints.dir:                             "s3://retail-checkpoints/flink"
+    state.savepoints.dir:                              "s3://retail-checkpoints/savepoints"
+    s3.endpoint:                                       "http://minio-nodeport.retail-analytics:9000"
+    s3.access-key:                                     "admin"
+    s3.secret-key:                                     "password123"
+    s3.path.style.access:                              "true"
+    execution.checkpointing.interval:                  "60000"
+    execution.checkpointing.mode:                      "EXACTLY_ONCE"
+    execution.checkpointing.min-pause:                 "10000"
+    execution.checkpointing.timeout:                   "300000"
+    execution.checkpointing.max-concurrent-checkpoints: "1"
+    execution.checkpointing.tolerable-checkpoint-failure-count: "5"
+    restart-strategy:                                  "exponential-delay"
+    restart-strategy.exponential-delay.initial-backoff: "1 s"
+    restart-strategy.exponential-delay.backoff-multiplier: "2.0"
+    restart-strategy.exponential-delay.max-backoff:    "1 min"
+    restart-strategy.exponential-delay.reset-backoff-threshold: "1 h"
+    restart-strategy.exponential-delay.jitter-factor:  "0.1"
+    pipeline.watermark-alignment.allow-unaligned-source-splits: "true"
+    metrics.reporter.prom.factory.class: "org.apache.flink.metrics.prometheus.PrometheusReporterFactory"
+    metrics.reporter.prom.port:          "9249"
+    rest.flamegraph.enabled:             "true"
+    # S3A config via image-baked core-site.xml (classpath JAR method)
+    env.hadoop.conf.dir: "/opt/flink/hadoop-conf"
+  jobManager:
+    resource:
+      memory: "1024m"
+      cpu: 0.5
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+          - name: flink-main-container
+            envFrom:
+              - configMapRef:
+                  name: retail-analytics-config
+              - secretRef:
+                  name: minio-credentials
+            env:
+              - name: KAFKA_BROKERS
+                value: "retail-kafka-kafka-bootstrap.retail-analytics:9092"
+              - name: MINIO_ENDPOINT
+                value: "http://minio-nodeport.retail-analytics:9000"
+              - name: MINIO_ACCESS_KEY
+                value: "admin"
+              - name: MINIO_SECRET_KEY
+                value: "password123"
+              - name: CHECKPOINT_DIR
+                value: "s3://retail-checkpoints/flink"
+              - name: ICEBERG_WAREHOUSE
+                value: "s3://retail-warehouse/iceberg"
+              - name: ICEBERG_REST_CATALOG_URI
+                value: "http://iceberg-rest-catalog.retail-analytics:8181"
+              - name: PARALLELISM
+                value: "2"
+              - name: ALLOWED_LATENESS_S
+                value: "120"
+              # 60s checkpoint interval (default Python code is 30s).
+              # During Kappa replay the IcebergFilesCommitter writes many parquet
+              # files per checkpoint period — 60s gives the 2PC committer more
+              # breathing room before the next barrier arrives.
+              - name: CHECKPOINT_INTERVAL_MS
+                value: "60000"
+              # AWS env vars for S3A EnvironmentVariableCredentialsProvider fallback
+              - name: AWS_ACCESS_KEY_ID
+                value: "admin"
+              - name: AWS_SECRET_ACCESS_KEY
+                value: "password123"
+            resources:
+              requests:
+                memory: "1Gi"
+                cpu: "500m"
+              limits:
+                memory: "1.5Gi"
+                cpu: "1"
+  taskManager:
+    resource:
+      memory: "2048m"
+      cpu: 0.5
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+          - name: flink-main-container
+            envFrom:
+              - configMapRef:
+                  name: retail-analytics-config
+              - secretRef:
+                  name: minio-credentials
+            env:
+              - name: KAFKA_BROKERS
+                value: "retail-kafka-kafka-bootstrap.retail-analytics:9092"
+              - name: MINIO_ENDPOINT
+                value: "http://minio-nodeport.retail-analytics:9000"
+              - name: MINIO_ACCESS_KEY
+                value: "admin"
+              - name: MINIO_SECRET_KEY
+                value: "password123"
+              - name: AWS_ACCESS_KEY_ID
+                value: "admin"
+              - name: AWS_SECRET_ACCESS_KEY
+                value: "password123"
+            resources:
+              requests:
+                memory: "2Gi"
+                cpu: "500m"
+              limits:
+                memory: "3Gi"
+                cpu: "2"
+            ports:
+              - containerPort: 9249
+                name: prom-metrics
+  serviceAccount: flink
+  job:
+    entryClass: org.apache.flink.client.python.PythonDriver
+    args:
+      - "-py"
+      - "/opt/flink/jobs/retail_job.py"
+      - "--pyFiles"
+      - "/opt/flink/jobs/transformers.py,/opt/flink/jobs/models.py"
+    parallelism: 2
+    upgradeMode: stateless
+    allowNonRestoredState: true
+    state: running
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: flink-ui-nodeport
+  namespace: retail-analytics
+spec:
+  type: NodePort
+  selector:
+    component: jobmanager
+    app: retail-analytics-job
+  ports:
+    - port: 8081
+      targetPort: 8081
+      nodePort: 30082

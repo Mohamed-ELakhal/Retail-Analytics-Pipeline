@@ -1,0 +1,73 @@
+---
+# MinIO Tenant — S3-compatible object storage
+# Same pattern as fraud-detection project.
+# Buckets: retail-warehouse (Iceberg), retail-checkpoints (Flink RocksDB)
+apiVersion: v1
+kind: Secret
+metadata:
+  name: minio-env-config
+  namespace: retail-analytics
+type: Opaque
+stringData:
+  config.env: |
+    export MINIO_ROOT_USER="admin"
+    export MINIO_ROOT_PASSWORD="password123"
+---
+apiVersion: minio.min.io/v2
+kind: Tenant
+metadata:
+  name: retail-minio
+  namespace: retail-analytics
+  labels:
+    app.kubernetes.io/part-of: retail-analytics
+spec:
+  image: minio/minio:RELEASE.2024-03-15T01-07-19Z
+  imagePullPolicy: IfNotPresent
+  configuration:
+    name: minio-env-config
+  pools:
+    - name: pool-0
+      servers: 1
+      volumesPerServer: 2
+      volumeClaimTemplate:
+        metadata:
+          name: data
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 15Gi
+      resources:
+        requests:
+          cpu:    "500m"
+          memory: "512Mi"
+        limits:
+          cpu:    "1"
+          memory: "1Gi"
+  buckets:
+    - name: retail-warehouse
+    - name: retail-checkpoints
+  requestAutoCert: false
+  exposeServices:
+    console: true
+    minio:   true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio-nodeport
+  namespace: retail-analytics
+spec:
+  type: NodePort
+  selector:
+    v1.min.io/tenant: retail-minio
+  ports:
+    - name: s3-api
+      port:       9000
+      targetPort: 9000
+      nodePort:   30000
+    - name: console
+      port:       9001
+      targetPort: 9001
+      nodePort:   30001

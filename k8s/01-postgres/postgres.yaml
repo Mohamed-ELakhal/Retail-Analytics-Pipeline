@@ -1,0 +1,230 @@
+---
+# PostgreSQL — CDC source for Debezium
+#
+# Logical replication requirements:
+#   wal_level=logical, max_replication_slots>=1, max_wal_senders>=1
+#   debezium_user with REPLICATION privilege
+#   PUBLICATION covering all CDC tables
+#   REPLICA IDENTITY FULL on all tables (captures before+after for UPDATE/DELETE)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init-scripts
+  namespace: retail-analytics
+data:
+  01-init-db.sql: |
+    CREATE USER debezium_user WITH REPLICATION LOGIN PASSWORD 'debezium_pass';
+    GRANT CONNECT ON DATABASE retail_db TO debezium_user;
+    GRANT USAGE ON SCHEMA public TO debezium_user;
+    GRANT SELECT ON ALL TABLES IN SCHEMA public TO debezium_user;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO debezium_user;
+
+    CREATE TABLE stores (
+        store_id   SERIAL PRIMARY KEY,
+        store_name VARCHAR(100) NOT NULL,
+        city       VARCHAR(100),
+        state      VARCHAR(50),
+        country    VARCHAR(50) DEFAULT 'US',
+        region     VARCHAR(50),
+        store_type VARCHAR(30),
+        opened_at  TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+    );
+    CREATE TABLE products (
+        product_id   SERIAL PRIMARY KEY,
+        sku          VARCHAR(50) UNIQUE NOT NULL,
+        product_name VARCHAR(200) NOT NULL,
+        category     VARCHAR(100),
+        subcategory  VARCHAR(100),
+        brand        VARCHAR(100),
+        unit_cost    NUMERIC(10,2),
+        unit_price   NUMERIC(10,2),
+        is_active    BOOLEAN DEFAULT TRUE,
+        created_at   TIMESTAMP DEFAULT NOW(),
+        updated_at   TIMESTAMP DEFAULT NOW()
+    );
+    CREATE TABLE customers (
+        customer_id SERIAL PRIMARY KEY,
+        email       VARCHAR(200) UNIQUE NOT NULL,
+        first_name  VARCHAR(100),
+        last_name   VARCHAR(100),
+        tier        VARCHAR(20) DEFAULT 'standard',
+        created_at  TIMESTAMP DEFAULT NOW(),
+        updated_at  TIMESTAMP DEFAULT NOW()
+    );
+    CREATE TABLE orders (
+        order_id        SERIAL PRIMARY KEY,
+        customer_id     INT REFERENCES customers(customer_id),
+        store_id        INT REFERENCES stores(store_id),
+        status          VARCHAR(30) DEFAULT 'pending',
+        channel         VARCHAR(20) DEFAULT 'in_store',
+        total_amount    NUMERIC(12,2),
+        discount_amount NUMERIC(10,2) DEFAULT 0,
+        tax_amount      NUMERIC(10,2) DEFAULT 0,
+        created_at      TIMESTAMP DEFAULT NOW(),
+        updated_at      TIMESTAMP DEFAULT NOW()
+    );
+    CREATE TABLE order_items (
+        item_id      SERIAL PRIMARY KEY,
+        order_id     INT REFERENCES orders(order_id),
+        product_id   INT REFERENCES products(product_id),
+        quantity     INT NOT NULL DEFAULT 1,
+        unit_price   NUMERIC(10,2) NOT NULL,
+        discount_pct NUMERIC(5,2) DEFAULT 0,
+        line_total   NUMERIC(12,2) GENERATED ALWAYS AS
+                         (quantity * unit_price * (1 - discount_pct/100)) STORED,
+        created_at   TIMESTAMP DEFAULT NOW()
+    );
+
+    ALTER TABLE orders      REPLICA IDENTITY FULL;
+    ALTER TABLE order_items REPLICA IDENTITY FULL;
+    ALTER TABLE customers   REPLICA IDENTITY FULL;
+    ALTER TABLE products    REPLICA IDENTITY FULL;
+    ALTER TABLE stores      REPLICA IDENTITY FULL;
+
+    CREATE PUBLICATION debezium_pub FOR TABLE
+        orders, order_items, products, stores, customers;
+
+  02-seed-data.sql: |
+    INSERT INTO stores (store_name, city, state, region, store_type) VALUES
+        ('Manhattan Flagship',   'New York',      'NY', 'Northeast', 'flagship'),
+        ('Brooklyn Express',     'Brooklyn',      'NY', 'Northeast', 'express'),
+        ('LA Flagship',          'Los Angeles',   'CA', 'West',      'flagship'),
+        ('SF Union Square',      'San Francisco', 'CA', 'West',      'express'),
+        ('Chicago Michigan Ave', 'Chicago',       'IL', 'Midwest',   'flagship'),
+        ('Chicago Loop Express', 'Chicago',       'IL', 'Midwest',   'express'),
+        ('Houston Galleria',     'Houston',       'TX', 'South',     'flagship'),
+        ('Dallas Uptown',        'Dallas',        'TX', 'South',     'express'),
+        ('Seattle Pike Place',   'Seattle',       'WA', 'West',      'flagship'),
+        ('Online Store',         'Virtual',       'NA', 'National',  'online');
+
+    INSERT INTO products (sku, product_name, category, subcategory, brand, unit_cost, unit_price) VALUES
+        ('ELEC-001', 'Wireless Headphones ANC',  'Electronics', 'Audio',       'SoundMax',   89.99,  199.99),
+        ('ELEC-002', '4K Smart TV 55"',          'Electronics', 'Television',  'VistaView', 349.99,  799.99),
+        ('ELEC-003', 'Laptop Pro 15"',           'Electronics', 'Computers',   'TechPro',   599.99, 1299.99),
+        ('ELEC-004', 'Wireless Charging Pad',    'Electronics', 'Accessories', 'ChargeFast', 12.99,   39.99),
+        ('ELEC-005', 'Bluetooth Speaker',        'Electronics', 'Audio',       'SoundMax',   29.99,   79.99),
+        ('APPL-001', 'Coffee Maker Deluxe',      'Appliances',  'Kitchen',     'BrewMaster', 39.99,   89.99),
+        ('APPL-002', 'Air Purifier HEPA',        'Appliances',  'Air Quality', 'CleanAir',   59.99,  149.99),
+        ('APPL-003', 'Robot Vacuum Pro',         'Appliances',  'Cleaning',    'CleanBot',  149.99,  349.99),
+        ('CLTH-001', 'Men''s Running Shoes',     'Clothing',    'Footwear',    'SpeedRun',   29.99,   89.99),
+        ('CLTH-002', 'Women''s Yoga Pants',      'Clothing',    'Activewear',  'FlexFit',    14.99,   49.99),
+        ('HOME-001', 'Memory Foam Pillow Set',   'Home',        'Bedding',     'DreamRest',  12.99,   39.99),
+        ('HOME-002', 'Non-stick Cookware Set',   'Home',        'Kitchen',     'ChefSelect', 49.99,  129.99),
+        ('SPRT-001', 'Yoga Mat Premium 6mm',     'Sports',      'Yoga',        'ZenFlex',     8.99,   29.99),
+        ('SPRT-002', 'Resistance Band Set',      'Sports',      'Fitness',     'PowerBand',   6.99,   24.99),
+        ('FOOD-001', 'Organic Green Tea 50-bag', 'Food',        'Beverages',   'NatureBrew',  3.99,   12.99),
+        ('FOOD-002', 'Protein Bar Box 12ct',     'Food',        'Snacks',      'FitFuel',     9.99,   24.99),
+        ('BOOK-001', 'Data Engineering Handbook','Books',       'Technology',  'TechPress',  12.99,   39.99),
+        ('BOOK-002', 'Streaming Systems Guide',  'Books',       'Technology',  'TechPress',  14.99,   44.99);
+
+    INSERT INTO customers (email, first_name, last_name, tier) VALUES
+        ('alice.johnson@email.com', 'Alice', 'Johnson',  'gold'),
+        ('bob.smith@email.com',     'Bob',   'Smith',    'standard'),
+        ('carol.davis@email.com',   'Carol', 'Davis',    'platinum'),
+        ('david.wilson@email.com',  'David', 'Wilson',   'silver'),
+        ('emma.brown@email.com',    'Emma',  'Brown',    'gold'),
+        ('frank.miller@email.com',  'Frank', 'Miller',   'standard'),
+        ('grace.taylor@email.com',  'Grace', 'Taylor',   'silver'),
+        ('henry.anders@email.com',  'Henry', 'Anderson', 'standard'),
+        ('iris.thomas@email.com',   'Iris',  'Thomas',   'platinum'),
+        ('jack.white@email.com',    'Jack',  'White',    'standard'),
+        ('karen.lee@email.com',     'Karen', 'Lee',      'gold'),
+        ('liam.harris@email.com',   'Liam',  'Harris',   'standard'),
+        ('mia.clark@email.com',     'Mia',   'Clark',    'silver'),
+        ('noah.lewis@email.com',    'Noah',  'Lewis',    'standard'),
+        ('olivia.young@email.com',  'Olivia','Young',    'platinum');
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: retail-analytics
+  labels:
+    app: postgres
+    app.kubernetes.io/part-of: retail-analytics
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:15
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: retail_db
+            - name: POSTGRES_USER
+              value: retail_user
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: password
+          # Pass wal_level=logical as server flags — more reliable than
+          # POSTGRES_INITDB_ARGS which only applies on first db initialization.
+          command:
+            - docker-entrypoint.sh
+            - postgres
+            - -c
+            - wal_level=logical
+            - -c
+            - max_replication_slots=10
+            - -c
+            - max_wal_senders=10
+            - -c
+            - wal_keep_size=1024
+          volumeMounts:
+            - name: init-scripts
+              mountPath: /docker-entrypoint-initdb.d
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "retail_user", "-d", "retail_db"]
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "retail_user", "-d", "retail_db"]
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu:    "250m"
+            limits:
+              memory: "512Mi"
+              cpu:    "500m"
+      volumes:
+        - name: init-scripts
+          configMap:
+            name: postgres-init-scripts
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: retail-analytics
+  labels:
+    app: postgres
+spec:
+  type: NodePort
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+      nodePort: 30432

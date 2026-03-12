@@ -1,0 +1,176 @@
+---
+# k8s/08-spark/spark-backfill-cronjob.yaml
+#
+# Runs the idempotent Spark backfill nightly at 02:00 UTC.
+#
+# What it does every run:
+#   1. JDBC-reads orders/order_items/products/stores from Postgres
+#   2. MERGE INTO silver.sales_enriched   (key: event_id = "{order_id}_{item_id}")
+#   3. MERGE INTO gold.daily_store_metrics (key: dt + store_id + category)
+#
+# Safe to re-run at any time — MERGE INTO is fully idempotent.
+# Flink owns the last 5 minutes (SAFETY_MINS); Spark backfills everything older.
+#
+# Manual trigger (without waiting for cron schedule):
+#   kubectl create job spark-backfill-manual \
+#     --from=cronjob/spark-backfill-nightly \
+#     -n retail-analytics
+#
+# Re-run idempotency test:
+#   Run the above twice — row counts must not change on second run.
+#
+# ── Fixes applied (2026-03-10) ────────────────────────────────────────────────
+# FIX 1 — restartPolicy: Never  (was: OnFailure)
+#   OnFailure restarts the container in-place, wiping logs on each attempt.
+#   The job controller then deletes the pod on backoff, making post-mortem
+#   impossible. Never creates a fresh pod per attempt and keeps failed pods
+#   alive until ttlSecondsAfterFinished so logs are always retrievable.
+#
+# FIX 2 — backoffLimit: 2  (was: 0)
+#   backoffLimit:0 + restartPolicy:OnFailure caused the job to delete its own
+#   pod immediately on the first container exit, destroying all logs before
+#   anything could read them.
+#
+# FIX 3 — ttlSecondsAfterFinished: 3600  (was: 600)
+#   10 minutes was too short — failed pods were GC'd before the polling loop
+#   in step-12 could capture logs. 1 hour gives ample time for post-mortem.
+#
+# FIX 4 — AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION
+#   The AWS SDK v2 inside the Spark JVM has its own credential provider chain
+#   that ignores MINIO_KEY/MINIO_SECRET entirely. It looks specifically for
+#   AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. Without these the MERGE INTO
+#   fails with SdkClientException: Unable to load credentials from any provider.
+#   AWS_REGION is also required by the SDK even for non-AWS S3 endpoints.
+#
+# FIX 5 — MERGE_ISOLATION_LEVEL: snapshot  (new)
+#   Flink continuously appends new parquet files to silver.sales_enriched.
+#   Iceberg's default SERIALIZABLE isolation treats any new file appearing
+#   mid-scan as a conflict and aborts with ValidationException: Found
+#   conflicting files. Since Flink only appends NEW event_ids (> safety gap)
+#   and Spark only merges OLD event_ids (< safety gap), there is no real
+#   row-level conflict — only file-level noise. Snapshot isolation validates
+#   actual key conflicts rather than file presence, allowing both writers
+#   to proceed safely. The Python script must pass this to SparkSession:
+#     .config("spark.sql.iceberg.merge.mode", "copy-on-write")   (if needed)
+#   AND set the table property at startup:
+#     spark.sql("ALTER TABLE retail_catalog.silver.sales_enriched
+#                SET TBLPROPERTIES ('write.merge.isolation-level'='snapshot')")
+#     spark.sql("ALTER TABLE retail_catalog.gold.daily_store_metrics
+#                SET TBLPROPERTIES ('write.merge.isolation-level'='snapshot')")
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: spark-backfill-nightly
+  namespace: retail-analytics
+  labels:
+    app: spark-backfill
+    component: batch
+spec:
+  # 02:00 UTC daily — after midnight traffic dip, before business hours
+  schedule: "0 2 * * *"
+
+  # Never run two backfill jobs in parallel (second would conflict on partitions)
+  concurrencyPolicy: Forbid
+
+  # Keep last 3 successful and 1 failed job for log inspection
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+
+  # Don't try to catch up missed runs (e.g. after cluster downtime)
+  startingDeadlineSeconds: 3600
+
+  jobTemplate:
+    spec:
+      # FIX 1+2: was backoffLimit:0 + restartPolicy:OnFailure — pods were
+      # deleted immediately on failure, destroying logs before capture.
+      backoffLimit: 2
+
+      # FIX 3: was 600 (10 min) — too short for post-mortem log capture.
+      ttlSecondsAfterFinished: 3600
+
+      template:
+        metadata:
+          labels:
+            app: spark-backfill
+            triggered-by: cronjob
+        spec:
+          # FIX 1: Never keeps the pod alive after failure so logs survive.
+          # OnFailure restarts in-place and wipes --previous logs on each exit.
+          restartPolicy: Never
+
+          containers:
+            - name: spark-backfill
+              image: retail-analytics/spark-backfill:latest
+              imagePullPolicy: Never   # loaded via kind load docker-image in step-08
+
+              env:
+                # Iceberg REST catalog — same catalog Flink writes to
+                - name: CATALOG_URL
+                  value: "http://iceberg-rest-catalog.retail-analytics:8181"
+                - name: WAREHOUSE
+                  value: "s3://retail-warehouse/iceberg"
+
+                # MinIO (S3-compatible object store)
+                - name: MINIO_EP
+                  value: "http://minio-nodeport.retail-analytics:9000"
+                - name: MINIO_KEY
+                  value: "admin"
+                - name: MINIO_SECRET
+                  value: "password123"
+
+                # FIX 4: AWS SDK v2 credential chain — ignores MINIO_KEY/SECRET.
+                # Must be present even for MinIO; SDK refuses to sign without them.
+                - name: AWS_ACCESS_KEY_ID
+                  value: "admin"
+                - name: AWS_SECRET_ACCESS_KEY
+                  value: "password123"
+                # Required by SDK v2 even for non-AWS S3-compatible endpoints.
+                - name: AWS_REGION
+                  value: "us-east-1"
+
+                # Postgres source — retail_user has SELECT on all tables
+                - name: PG_HOST
+                  value: "postgres.retail-analytics"
+                - name: PG_PORT
+                  value: "5432"
+                - name: PG_DB
+                  value: "retail_db"
+                - name: PG_USER
+                  value: "retail_user"
+                - name: PG_PASS
+                  value: "retail_pass"
+
+                # Safety gap — Flink owns the last N minutes, Spark skips them
+                - name: SAFETY_MINS
+                  value: "5"
+
+                # FIX 5: Iceberg snapshot isolation for concurrent Flink writes.
+                # Flink appends new event_ids; Spark merges old ones — no real
+                # conflict exists. Snapshot isolation checks key-level conflicts
+                # rather than file presence, preventing false ValidationException.
+                # The Python script must apply this via ALTER TABLE at startup
+                # (see comment block at top of file for the exact SQL).
+                - name: MERGE_ISOLATION_LEVEL
+                  value: "snapshot"
+
+                # Set to "true" for a read-only validation run (no writes to Iceberg)
+                - name: DRY_RUN
+                  value: "false"
+
+              resources:
+                requests:
+                  memory: "2Gi"
+                  cpu:    "250m"
+                limits:
+                  memory: "4Gi"
+                  cpu:    "2000m"
+
+              volumeMounts:
+                - name: spark-tmp
+                  mountPath: /tmp/spark
+
+          volumes:
+            - name: spark-tmp
+              emptyDir:
+                sizeLimit: "2Gi"

@@ -1,0 +1,95 @@
+---
+# KafkaNodePool — KRaft mode, same pattern as fraud-detection
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaNodePool
+metadata:
+  name: kafka
+  namespace: retail-analytics
+  labels:
+    strimzi.io/cluster: retail-kafka
+    app.kubernetes.io/part-of: retail-analytics
+spec:
+  replicas: 3
+  roles: [controller, broker]
+  storage:
+    type: jbod
+    volumes:
+      - id: 0
+        type: persistent-claim
+        size: 15Gi
+        deleteClaim: false
+  resources:
+    requests: { memory: "1Gi", cpu: "500m" }
+    limits:   { memory: "2Gi", cpu: "1" }
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: Kafka
+metadata:
+  name: retail-kafka
+  namespace: retail-analytics
+  annotations:
+    strimzi.io/node-pools: enabled
+    strimzi.io/kraft: enabled
+spec:
+  kafka:
+    version: 3.6.1
+    metadataVersion: 3.6-IV2
+    listeners:
+      - name: plain
+        port: 9092
+        type: internal
+        tls: false
+      - name: external
+        port: 9094
+        type: nodeport
+        tls: false
+        configuration:
+          bootstrap:
+            nodePort: 30092
+          brokers:
+            - { broker: 0, nodePort: 30093 }
+            - { broker: 1, nodePort: 30094 }
+            - { broker: 2, nodePort: 30095 }
+    config:
+      offsets.topic.replication.factor:         "1"
+      transaction.state.log.replication.factor: "1"
+      transaction.state.log.min.isr:            "1"
+      default.replication.factor:               "1"
+      min.insync.replicas:                      "1"
+      # Flink exactly-once needs extended transaction timeout
+      transaction.max.timeout.ms:               "900000"
+      auto.create.topics.enable:                "false"
+      log.retention.hours:                      "168"
+    metricsConfig:
+      type: jmxPrometheusExporter
+      valueFrom:
+        configMapKeyRef:
+          name: kafka-metrics-config
+          key: kafka-metrics-config.yml
+  entityOperator:
+    topicOperator:
+      resources:
+        requests: { memory: "256Mi", cpu: "100m" }
+    userOperator:
+      resources:
+        requests: { memory: "256Mi", cpu: "100m" }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-metrics-config
+  namespace: retail-analytics
+data:
+  kafka-metrics-config.yml: |
+    lowercaseOutputName: true
+    rules:
+      - pattern: kafka.server<type=BrokerTopicMetrics, name=(BytesInPerSec|BytesOutPerSec|MessagesInPerSec)><>OneMinuteRate
+        name: kafka_server_brokertopicmetrics_$1_rate
+        type: GAUGE
+      - pattern: kafka.server<type=FetcherLagMetrics, name=ConsumerLag, clientId=(.+), topic=(.+), partition=(.*)><>Value
+        name: kafka_server_fetcherlagmetrics_consumerlag
+        labels: { clientId: "$1", topic: "$2", partition: "$3" }
+        type: GAUGE
+      - pattern: kafka.controller<type=KafkaController, name=ActiveControllerCount><>Value
+        name: kafka_controller_active_controller_count
+        type: GAUGE
